@@ -13438,6 +13438,77 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Localnet multicast static flood overlap])
+AT_KEYWORDS([IP-multicast localnet mcast-flood])
+
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl set Logical_Switch sw0 \
+    other_config:mcast_snoop=true other_config:mcast_querier=false
+check ovn-nbctl lsp-add sw0 receiver
+for i in 1 2; do
+    check ovn-nbctl lsp-add sw0 ln$i \
+        -- lsp-set-type ln$i localnet \
+        -- lsp-set-addresses ln$i unknown \
+        -- lsp-set-options ln$i network_name=phys$i mcast_flood_reports=true
+done
+check ovn-nbctl --wait=sb set Logical_Switch_Port ln1 options:mcast_flood=true
+check ovn-sbctl chassis-add hv1 geneve 192.0.2.1
+
+dp=$(fetch_column Datapath_Binding _uuid external_ids:name=sw0)
+chassis=$(fetch_column Chassis _uuid name=hv1)
+receiver=$(fetch_column Port_Binding _uuid logical_port=receiver)
+ln1=$(fetch_column Port_Binding _uuid logical_port=ln1)
+ln2=$(fetch_column Port_Binding _uuid logical_port=ln2)
+
+dnl Include explicit localnet membership as well as the implicit localnet
+dnl destinations added by northd. Neither must overlap with static flooding.
+for group in 239.0.1.68 ff05::1234; do
+    check_uuid ovn-sbctl create IGMP_Group address=\"$group\" \
+        datapath=$dp chassis=$chassis chassis_name=hv1 \
+        ports="$receiver,$ln1,$ln2"
+done
+check ovn-nbctl --wait=sb sync
+
+check_groups() {
+    check_column "$1" Multicast_Group ports name=239.0.1.68 datapath=$dp
+    check_column "$1" Multicast_Group ports name='"ff05::1234"' datapath=$dp
+}
+
+dnl Only the flooded localnet must be excluded. Report flooding alone must
+dnl not exclude a localnet from multicast data delivery.
+dnl The IGMP_Group rows were written to the SB directly, so --wait=sb does not
+dnl guarantee northd has processed them yet.  Wait for the first result.
+wait_column "$ln1" Multicast_Group ports name=_MC_static datapath=$dp
+wait_column "$receiver $ln2" Multicast_Group ports name=239.0.1.68 datapath=$dp
+wait_column "$receiver $ln2" Multicast_Group ports name='"ff05::1234"' \
+    datapath=$dp
+check_groups "$receiver $ln2"
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+dnl Changing the option must move each localnet between the two paths.
+check ovn-nbctl --wait=sb set Logical_Switch_Port ln2 options:mcast_flood=true
+check_column "$ln1 $ln2" Multicast_Group ports name=_MC_static datapath=$dp
+check_groups "$receiver"
+
+check ovn-nbctl --wait=sb set Logical_Switch_Port ln1 options:mcast_flood=false
+check_column "$ln2" Multicast_Group ports name=_MC_static datapath=$dp
+check_groups "$receiver $ln1"
+
+check ovn-nbctl --wait=sb set Logical_Switch_Port ln2 options:mcast_flood=false
+check_row_count Multicast_Group 0 name=_MC_static datapath=$dp
+check_groups "$receiver $ln1 $ln2"
+
+dnl An absent option has the same behavior as mcast_flood=false.
+check ovn-nbctl --wait=sb remove Logical_Switch_Port ln1 options mcast_flood
+check_groups "$receiver $ln1 $ln2"
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([PCD-4343 live migration incremental processing])
 ovn_start
 

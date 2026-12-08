@@ -716,11 +716,16 @@ ovn_igmp_group_aggregate_ports(struct ovn_igmp_group *igmp_group,
         free(entry);
     }
 
-    if (igmp_group->datapath->n_localnet_ports) {
-        ovn_multicast_add_ports(mcast_groups, igmp_group->datapath,
-                                &igmp_group->mcgroup,
-                                igmp_group->datapath->localnet_ports,
-                                igmp_group->datapath->n_localnet_ports);
+    for (size_t i = 0; i < igmp_group->datapath->n_localnet_ports; i++) {
+        struct ovn_port *port = igmp_group->datapath->localnet_ports[i];
+
+        /* Flooded ports already receive a copy through MC_STATIC.  As in
+         * ovn_igmp_group_get_ports(), exclude them from the learned group
+         * to avoid sending the same packet twice through the localnet.
+         */
+        if (!port->mcast_info.flood) {
+            ovn_multicast_add(mcast_groups, &igmp_group->mcgroup, port);
+        }
     }
 }
 

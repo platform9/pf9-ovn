@@ -6634,8 +6634,9 @@ extend_table_list(struct unixctl_conn *conn, int argc OVS_UNUSED,
  * This is what ties the statistics of a meter in the switch ("ovs-ofctl
  * meter-stats"), where the packets that a QoS rule dropped are counted, to
  * the port and the direction of the rule, which are in the match.  A rule
- * with a peak rate has two meters with the same pipeline and match: the one
- * in the lower table is the peak rate meter. */
+ * with a peak rate has two meters, in the same table: the match of the peak
+ * rate meter ends in "reg0[20] == 0", that of the meter of the rate in
+ * "reg0[20] == 1". */
 static void
 meter_lflow_list(struct unixctl_conn *conn, int argc OVS_UNUSED,
                  const char *argv[] OVS_UNUSED, void *ctx_)

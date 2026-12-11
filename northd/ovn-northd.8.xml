@@ -930,19 +930,6 @@
       </li>
 
       <li>
-        For every qos_rules entry in a logical switch with metering enabled
-        and a peak rate in <code>external_ids:pf9-peak-rate</code>, the flow
-        at the priority mentioned in the QoS table also applies
-        <code>set_meter(<var>peak</var>, <var>peak_burst</var>);</code>.
-        <var>peak_burst</var> is what the peak rate transfers in 10 ms, but
-        at least 600 kilobits.  This meter and the one in the next table
-        together limit the traffic to the average rate, with bursts that are
-        limited to the peak rate.  It is in this table because OVS can apply
-        only one meter per flow, and ahead of the other meter so that a
-        packet that exceeds the peak rate does not use up any of the burst.
-      </li>
-
-      <li>
         One priority-0 fallback flow that matches all packets and advances to
         the next table.
       </li>
@@ -962,6 +949,24 @@
         For every qos_rules entry in a logical switch with metering
         enabled, a flow will be added at the priority mentioned in the
         QoS table.
+      </li>
+
+      <li>
+        For every qos_rules entry in a logical switch with metering enabled
+        and a peak rate in <code>external_ids:pf9-peak-rate</code>, there
+        are two flows at the priority mentioned in the QoS table instead of
+        the one, because OVS can apply only one meter per flow.  The first
+        matches <code>(<var>match</var>) &amp;&amp; reg0[20] == 0</code> and
+        has the actions <code>reg0[20] = 1; set_meter(<var>peak</var>,
+        <var>peak_burst</var>); next(table=<var>this table</var>);</code>.
+        The second matches <code>(<var>match</var>) &amp;&amp; reg0[20] ==
+        1</code> and has the actions <code>reg0[20] = 0;
+        set_meter(<var>rate</var>, <var>burst</var>); next;</code>.
+        <var>peak_burst</var> is what the peak rate transfers in 10 ms, but
+        at least 600 kilobits.  Together the two meters limit the traffic to
+        the rate, with bursts that are limited to the peak rate.  The peak
+        meter is first so that a packet that exceeds the peak rate does not
+        use up any of the burst.
       </li>
 
       <li>

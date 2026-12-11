@@ -2866,10 +2866,10 @@ or
         peak rate.  Without one, such a burst is sent as fast as it arrives.
       </p>
       <p>
-        A peak rate that is lower than <code>rate</code> is ignored, and one
-        that is equal to it has no effect.  The peak rate is enforced with a
-        granularity of 10 ms and of one 64 kB packet, so it is less exact
-        the lower it is.
+        A peak rate that is lower than <code>rate</code> is ignored.  One
+        that is equal to it holds the traffic to <code>rate</code> with no
+        burst above it.  The peak rate is enforced with a granularity of 10
+        ms and of one 64 kB packet, so it is less exact the lower it is.
       </p>
     </column>
 

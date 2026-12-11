@@ -121,6 +121,9 @@ static bool default_acl_drop;
 #define REGBIT_ACL_HINT_ALLOW_REL "reg0[17]"
 #define REGBIT_FROM_ROUTER_PORT   "reg0[18]"
 #define REGBIT_IP_FRAG            "reg0[19]"
+/* Set between the two passes of a packet through the QoS meter stage, for a
+ * QoS rule with a peak rate; see build_qos(). */
+#define REGBIT_QOS_PEAK_DONE      "reg0[20]"
 
 #define REG_ORIG_DIP_IPV4         "reg1"
 #define REG_ORIG_DIP_IPV6         "xxreg1"
@@ -7034,6 +7037,7 @@ static void
 build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
           struct lflow_ref *lflow_ref) {
     struct ds action = DS_EMPTY_INITIALIZER;
+    struct ds peak_match = DS_EMPTY_INITIALIZER;
 
     ovn_lflow_add(lflows, od, S_SWITCH_IN_QOS_MARK, 0, "1", "next;",
                   lflow_ref);
@@ -7080,10 +7084,10 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
                                   "that it is not lower than", peak,
                              UUID_ARGS(&qos->header_.uuid));
                 peak = 0;
-            } else if (peak == rate) {
-                /* Limits nothing that 'rate' does not already limit. */
-                peak = 0;
             }
+            /* A peak rate that is equal to the rate is not redundant: the
+             * meter of the rate lets 'burst' through as fast as it comes,
+             * which the peak meter holds to the rate. */
         }
 
         ds_clear(&action);
@@ -7104,25 +7108,6 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
             }
         }
 
-        if (peak) {
-            /* Peak rate.
-             *
-             * A packet has to pass two meters: this one, with the peak rate
-             * and a small burst, and the one with the average rate and the
-             * configured burst that the QoS Meter stage adds below.  Together
-             * they let a sender that has been idle send 'burst' at up to the
-             * peak rate before it is held to 'rate'.
-             *
-             * The two meters are set in two stages because OVS takes neither
-             * two bands in a meter (the kernel datapath supports one) nor two
-             * meters in a flow.  The peak meter is in the earlier stage so
-             * that a packet it drops does not use up any of the burst. */
-            int64_t peak_burst = MAX(peak / QOS_PEAK_BURST_DIV,
-                                     QOS_PEAK_MIN_BURST);
-            ds_put_format(&action, "set_meter(%"PRId64", %"PRId64"); ",
-                          peak, peak_burst);
-        }
-
         if (action.length) {
             ds_put_cstr(&action, "next;");
             ovn_lflow_add_with_hint(lflows, od, stage, qos->priority,
@@ -7132,7 +7117,58 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
 
         if (rate) {
             stage = ingress ? S_SWITCH_IN_QOS_METER : S_SWITCH_OUT_QOS_METER;
+            const char *match = qos->match;
+
+            if (peak) {
+                /* Peak rate.
+                 *
+                 * A packet has to pass two meters: one with the peak rate
+                 * and a small burst, and the one with the average rate and
+                 * the configured burst.  Together they let a sender that has
+                 * been idle send 'burst' at up to the peak rate before it is
+                 * held to 'rate'.
+                 *
+                 * OVS takes neither two bands in a meter (the kernel
+                 * datapath supports one) nor two meters in a flow, so the
+                 * packet goes through this stage twice: the first time, the
+                 * flow below applies the peak meter and sends the packet
+                 * back to this stage with REGBIT_QOS_PEAK_DONE set; the
+                 * second time, the flow after it applies the meter of the
+                 * rate and clears the bit, for the egress pipeline.
+                 *
+                 * Both flows have the match and the priority of the row, so
+                 * the same row wins in both passes, and rows without a peak
+                 * rate, which do not look at the bit, take part as before.
+                 * Nothing is added to the QoS mark stage, where the row that
+                 * wins may be another one.
+                 *
+                 * The peak meter is first so that a packet it drops does not
+                 * use up any of the burst. */
+                int64_t peak_burst = MAX(peak / QOS_PEAK_BURST_DIV,
+                                         QOS_PEAK_MIN_BURST);
+                ds_clear(&peak_match);
+                ds_put_format(&peak_match, "(%s) && "
+                              REGBIT_QOS_PEAK_DONE" == 0", qos->match);
+                ds_clear(&action);
+                ds_put_format(&action, REGBIT_QOS_PEAK_DONE" = 1; "
+                              "set_meter(%"PRId64", %"PRId64"); "
+                              "next(table=%d);", peak, peak_burst,
+                              ovn_stage_get_table(stage));
+                ovn_lflow_add_with_hint(lflows, od, stage, qos->priority,
+                                        ds_cstr(&peak_match),
+                                        ds_cstr(&action),
+                                        &qos->header_, lflow_ref);
+
+                ds_clear(&peak_match);
+                ds_put_format(&peak_match, "(%s) && "
+                              REGBIT_QOS_PEAK_DONE" == 1", qos->match);
+                match = ds_cstr(&peak_match);
+            }
+
             ds_clear(&action);
+            if (peak) {
+                ds_put_cstr(&action, REGBIT_QOS_PEAK_DONE" = 0; ");
+            }
             if (burst) {
                 ds_put_format(&action,
                               "set_meter(%"PRId64", %"PRId64"); next;",
@@ -7149,10 +7185,11 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
              */
             ovn_lflow_add_with_hint(lflows, od, stage,
                                     qos->priority,
-                                    qos->match, ds_cstr(&action),
+                                    match, ds_cstr(&action),
                                     &qos->header_, lflow_ref);
         }
     }
+    ds_destroy(&peak_match);
     ds_destroy(&action);
 }
 

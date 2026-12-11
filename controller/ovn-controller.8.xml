@@ -700,9 +700,10 @@
           QoS rule a meter is for.  The port is in <var>match</var>.
           <code>ingress</code> is the traffic that the port sends and
           <code>egress</code> the traffic that it receives.  A QoS rule with
-          a peak rate has two meters with the same <var>pipeline</var> and
-          <var>match</var>; the one in the lower <var>table</var> is the peak
-          rate meter.
+          a peak rate has two meters, in the same <var>table</var>: the
+          <var>match</var> of the peak rate meter ends in <code>reg0[20] ==
+          0</code>, that of the meter of the rate in <code>reg0[20] ==
+          1</code>.
         </p>
       </dd>
 

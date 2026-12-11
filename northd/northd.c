@@ -7016,6 +7016,20 @@ build_acls(const struct ls_stateful_record *ls_stateful_rec,
 
 #define QOS_MAX_DSCP 63
 
+/* A QoS row can carry a peak rate, in kbps, in its external_ids.  It is kept
+ * there, not in the 'bandwidth' column, so that the NB schema stays the
+ * upstream one. */
+#define QOS_PEAK_RATE_KEY "pf9-peak-rate"
+
+/* Burst of the peak meter, in kilobits.  The peak meter is there to cap the
+ * instantaneous rate, so its bucket is kept as small as it can be: 10 ms worth
+ * of the peak rate, which is about how precisely the datapath refills a
+ * bucket, but never less than what one GSO packet of 64 kB needs.  The
+ * datapath charges such a packet to the meter as a whole, and one that does
+ * not fit the bucket can never pass. */
+#define QOS_PEAK_BURST_DIV 100
+#define QOS_PEAK_MIN_BURST 600
+
 static void
 build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
           struct lflow_ref *lflow_ref) {
@@ -7037,6 +7051,40 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         int64_t rate = 0;
         int64_t burst = 0;
+        int64_t peak = 0;
+
+        for (size_t n = 0; n < qos->n_bandwidth; n++) {
+            if (!strcmp(qos->key_bandwidth[n], "rate")) {
+                rate = qos->value_bandwidth[n];
+            } else if (!strcmp(qos->key_bandwidth[n], "burst")) {
+                burst = qos->value_bandwidth[n];
+            }
+        }
+
+        const char *peak_s = smap_get(&qos->external_ids, QOS_PEAK_RATE_KEY);
+        if (peak_s) {
+            /* The meter rate is a 32-bit number of kbps. */
+            long long peak_ll;
+            if (str_to_llong(peak_s, 10, &peak_ll)
+                && peak_ll > 0 && peak_ll <= UINT32_MAX) {
+                peak = peak_ll;
+            }
+
+            if (!peak) {
+                VLOG_WARN_RL(&rl, "Bad '"QOS_PEAK_RATE_KEY"' value '%s' in "
+                                  "qos "UUID_FMT, peak_s,
+                             UUID_ARGS(&qos->header_.uuid));
+            } else if (!rate || peak < rate) {
+                VLOG_WARN_RL(&rl, "Ignoring '"QOS_PEAK_RATE_KEY"' %"PRId64
+                                  " in qos "UUID_FMT": it needs a 'rate' "
+                                  "that it is not lower than", peak,
+                             UUID_ARGS(&qos->header_.uuid));
+                peak = 0;
+            } else if (peak == rate) {
+                /* Limits nothing that 'rate' does not already limit. */
+                peak = 0;
+            }
+        }
 
         ds_clear(&action);
         for (size_t j = 0; j < qos->n_action; j++) {
@@ -7056,6 +7104,25 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
             }
         }
 
+        if (peak) {
+            /* Peak rate.
+             *
+             * A packet has to pass two meters: this one, with the peak rate
+             * and a small burst, and the one with the average rate and the
+             * configured burst that the QoS Meter stage adds below.  Together
+             * they let a sender that has been idle send 'burst' at up to the
+             * peak rate before it is held to 'rate'.
+             *
+             * The two meters are set in two stages because OVS takes neither
+             * two bands in a meter (the kernel datapath supports one) nor two
+             * meters in a flow.  The peak meter is in the earlier stage so
+             * that a packet it drops does not use up any of the burst. */
+            int64_t peak_burst = MAX(peak / QOS_PEAK_BURST_DIV,
+                                     QOS_PEAK_MIN_BURST);
+            ds_put_format(&action, "set_meter(%"PRId64", %"PRId64"); ",
+                          peak, peak_burst);
+        }
+
         if (action.length) {
             ds_put_cstr(&action, "next;");
             ovn_lflow_add_with_hint(lflows, od, stage, qos->priority,
@@ -7063,13 +7130,6 @@ build_qos(struct ovn_datapath *od, struct lflow_table *lflows,
                                     &qos->header_, lflow_ref);
         }
 
-        for (size_t n = 0; n < qos->n_bandwidth; n++) {
-            if (!strcmp(qos->key_bandwidth[n], "rate")) {
-                rate = qos->value_bandwidth[n];
-            } else if (!strcmp(qos->key_bandwidth[n], "burst")) {
-                burst = qos->value_bandwidth[n];
-            }
-        }
         if (rate) {
             stage = ingress ? S_SWITCH_IN_QOS_METER : S_SWITCH_OUT_QOS_METER;
             ds_clear(&action);

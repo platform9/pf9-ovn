@@ -2855,6 +2855,24 @@ or
       </ul>
     </column>
 
+    <column name="external_ids" key="pf9-peak-rate"
+            type='{"type": "integer", "minInteger": 1,
+                   "maxInteger": 4294967295}'>
+      <p>
+        The peak rate in kbps, for a row that has a <code>rate</code> in
+        <ref column="bandwidth"/>.  With a peak rate, <code>rate</code> is
+        the average rate: traffic that has been below it can exceed it, by
+        <code>burst</code> kilobits at most, but never goes faster than the
+        peak rate.  Without one, such a burst is sent as fast as it arrives.
+      </p>
+      <p>
+        A peak rate that is lower than <code>rate</code> is ignored, and one
+        that is equal to it has no effect.  The peak rate is enforced with a
+        granularity of 10 ms and of one 64 kB packet, so it is less exact
+        the lower it is.
+      </p>
+    </column>
+
     <column name="external_ids">
       See <em>External IDs</em> at the beginning of this document.
     </column>

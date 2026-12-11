@@ -683,6 +683,29 @@
         Lists each meter table entry and its local meter id.
       </dd>
 
+      <dt><code>meter-lflow-list</code></dt>
+      <dd>
+        <p>
+          Lists the meters that logical flows made with a
+          <code>set_meter</code> action, which is how QoS rules limit
+          bandwidth, one per line, with the logical flow that each belongs
+          to:
+        </p>
+        <pre fixed="yes">
+<var>meter-id</var>: <var>pipeline</var> table=<var>table</var> <var>bands</var>: <var>match</var>
+        </pre>
+        <p>
+          The switch counts the packets that a meter dropped (<code>ovs-ofctl
+          -O OpenFlow15 meter-stats br-int</code>); this command tells which
+          QoS rule a meter is for.  The port is in <var>match</var>.
+          <code>ingress</code> is the traffic that the port sends and
+          <code>egress</code> the traffic that it receives.  A QoS rule with
+          a peak rate has two meters with the same <var>pipeline</var> and
+          <var>match</var>; the one in the lower <var>table</var> is the peak
+          rate meter.
+        </p>
+      </dd>
+
       <dt><code>group-table-list</code></dt>
       <dd>
         Lists each group table entry and its local group id.

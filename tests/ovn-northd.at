@@ -10298,6 +10298,80 @@ AT_CHECK([ovn-sbctl lflow-list ls | grep qos | sed 's/table=../table=??/'], [0],
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([check OVN QoS peak rate logical flows])
+AT_KEYWORDS([OVN-QoS])
+ovn_start
+
+m4_define([QOS_FLOWS], [ovn-sbctl lflow-list ls | grep qos | grep -v 'priority=0 ' | sed 's/table=../table=??/'])
+
+check ovn-nbctl ls-add ls
+
+# A peak rate adds a meter with the peak rate to the QoS mark stage, ahead
+# of the meter with the average rate and the burst.  Its burst is 10 ms worth
+# of the peak rate, but at least 600 kilobits.
+check ovn-nbctl qos-add ls from-lport 100 'inport == "p1"' rate=1000 burst=800
+check ovn-nbctl qos-add ls to-lport 100 'outport == "p1"' rate=200000 burst=160000
+in_qos=$(fetch_column nb:QoS _uuid direction=from-lport)
+out_qos=$(fetch_column nb:QoS _uuid direction=to-lport)
+check ovn-nbctl set QoS $in_qos external_ids:pf9-peak-rate=4000
+check ovn-nbctl --wait=sb set QoS $out_qos external_ids:pf9-peak-rate=400000
+
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_mark     ), priority=100  , match=(inport == "p1"), action=(set_meter(4000, 600); next;)
+  table=??(ls_in_qos_meter    ), priority=100  , match=(inport == "p1"), action=(set_meter(1000, 800); next;)
+  table=??(ls_out_qos_mark    ), priority=100  , match=(outport == "p1"), action=(set_meter(400000, 4000); next;)
+  table=??(ls_out_qos_meter   ), priority=100  , match=(outport == "p1"), action=(set_meter(200000, 160000); next;)
+])
+
+# The peak meter goes after the marking of the same QoS row, and does not
+# depend on a burst.
+check ovn-nbctl qos-del ls to-lport
+check ovn-nbctl --wait=sb set QoS $in_qos action:dscp=10 bandwidth='{rate=1000}'
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_mark     ), priority=100  , match=(inport == "p1"), action=(ip.dscp = 10; set_meter(4000, 600); next;)
+  table=??(ls_in_qos_meter    ), priority=100  , match=(inport == "p1"), action=(set_meter(1000); next;)
+])
+
+# Changing the peak rate alone updates the flow.
+check ovn-nbctl --wait=sb set QoS $in_qos external_ids:pf9-peak-rate=8000
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_mark     ), priority=100  , match=(inport == "p1"), action=(ip.dscp = 10; set_meter(8000, 600); next;)
+  table=??(ls_in_qos_meter    ), priority=100  , match=(inport == "p1"), action=(set_meter(1000); next;)
+])
+
+# A peak rate that limits nothing or cannot be used leaves the QoS row as it
+# is without one: equal to the rate, lower than the rate, not a number, out
+# of range, or with no rate at all.
+m4_foreach([bad_peak], [[1000], [999], [fast], [0], [-5], [4294967296]], [
+check ovn-nbctl --wait=sb set QoS $in_qos external_ids:pf9-peak-rate=bad_peak
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_mark     ), priority=100  , match=(inport == "p1"), action=(ip.dscp = 10; next;)
+  table=??(ls_in_qos_meter    ), priority=100  , match=(inport == "p1"), action=(set_meter(1000); next;)
+])
+])
+
+check ovn-nbctl clear QoS $in_qos bandwidth
+check ovn-nbctl --wait=sb set QoS $in_qos external_ids:pf9-peak-rate=4000
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_mark     ), priority=100  , match=(inport == "p1"), action=(ip.dscp = 10; next;)
+])
+
+# Removing the peak rate removes the peak meter.
+check ovn-nbctl set QoS $in_qos bandwidth='{rate=1000, burst=800}'
+check ovn-nbctl --wait=sb clear QoS $in_qos action
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_mark     ), priority=100  , match=(inport == "p1"), action=(set_meter(4000, 600); next;)
+  table=??(ls_in_qos_meter    ), priority=100  , match=(inport == "p1"), action=(set_meter(1000, 800); next;)
+])
+check ovn-nbctl --wait=sb remove QoS $in_qos external_ids pf9-peak-rate
+AT_CHECK([QOS_FLOWS], [0], [dnl
+  table=??(ls_in_qos_meter    ), priority=100  , match=(inport == "p1"), action=(set_meter(1000, 800); next;)
+])
+
+AT_CLEANUP
+])
+
 AT_SETUP([Tiered ACL logical flows])
 AT_KEYWORDS([acl])
 

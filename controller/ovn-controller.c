@@ -73,6 +73,7 @@
 #include "simap.h"
 #include "smap.h"
 #include "sset.h"
+#include "uuid.h"
 #include "stream-ssl.h"
 #include "stream.h"
 #include "unixctl.h"
@@ -91,7 +92,14 @@
 VLOG_DEFINE_THIS_MODULE(main);
 
 static unixctl_cb_func ct_zone_list;
+/* What "meter-lflow-list" needs. */
+struct meter_lflow_list_ctx {
+    struct ovn_extend_table *meter_table;
+    struct ovsdb_idl *ovnsb_idl;
+};
+
 static unixctl_cb_func extend_table_list;
+static unixctl_cb_func meter_lflow_list;
 static unixctl_cb_func inject_pkt;
 static unixctl_cb_func engine_recompute_cmd;
 static unixctl_cb_func cluster_state_reset_cmd;
@@ -5743,6 +5751,12 @@ main(int argc, char *argv[])
                              extend_table_list,
                              &lflow_output_data->meter_table);
 
+    static struct meter_lflow_list_ctx meter_lflow_list_ctx;
+    meter_lflow_list_ctx.meter_table = &lflow_output_data->meter_table;
+    meter_lflow_list_ctx.ovnsb_idl = ovnsb_idl_loop.idl;
+    unixctl_command_register("meter-lflow-list", "", 0, 0,
+                             meter_lflow_list, &meter_lflow_list_ctx);
+
     unixctl_command_register("ct-zone-list", "", 0, 0,
                              ct_zone_list,
                              &ct_zones_data->current);
@@ -6607,6 +6621,64 @@ extend_table_list(struct unixctl_conn *conn, int argc OVS_UNUSED,
 
     free(nodes);
     simap_destroy(&items);
+
+    unixctl_command_reply(conn, ds_cstr(&ds));
+    ds_destroy(&ds);
+}
+
+/* Lists the meters that logical flows made (those of a set_meter() action,
+ * which is how QoS rules limit bandwidth) with the logical flow of each:
+ *
+ *     <meter id>: <pipeline> table=<logical table> <bands>: <match>
+ *
+ * This is what ties the statistics of a meter in the switch ("ovs-ofctl
+ * meter-stats"), where the packets that a QoS rule dropped are counted, to
+ * the port and the direction of the rule, which are in the match.  A rule
+ * with a peak rate has two meters with the same pipeline and match: the one
+ * in the lower table is the peak rate meter. */
+static void
+meter_lflow_list(struct unixctl_conn *conn, int argc OVS_UNUSED,
+                 const char *argv[] OVS_UNUSED, void *ctx_)
+{
+    static const char prefix[] = "__string: uuid ";
+    static const char bands[] = "bands=";
+    struct meter_lflow_list_ctx *ctx = ctx_;
+    struct sset lines = SSET_INITIALIZER(&lines);
+    struct ds ds = DS_EMPTY_INITIALIZER;
+
+    struct ovn_extend_table_info *item;
+    HMAP_FOR_EACH (item, hmap_node, &ctx->meter_table->existing) {
+        if (strncmp(item->name, prefix, strlen(prefix))) {
+            continue;
+        }
+
+        char uuid_s[UUID_LEN + 1];
+        struct uuid lflow_uuid;
+        ovs_strlcpy(uuid_s, item->name + strlen(prefix), sizeof uuid_s);
+        if (!uuid_from_string(&lflow_uuid, uuid_s)) {
+            continue;
+        }
+
+        const struct sbrec_logical_flow *lflow =
+            sbrec_logical_flow_get_for_uuid(ctx->ovnsb_idl, &lflow_uuid);
+        if (!lflow) {
+            continue;
+        }
+
+        const char *spec = strstr(item->name, bands);
+        /* Zero-padded id, so that the lines sort by it. */
+        sset_add_and_free(&lines, xasprintf(
+            "%010"PRIu32" %"PRIu32": %s table=%"PRId64" %s: %s",
+            item->table_id, item->table_id, lflow->pipeline, lflow->table_id,
+            spec ? spec : "", lflow->match));
+    }
+
+    const char **sorted = sset_sort(&lines);
+    for (size_t i = 0; i < sset_count(&lines); i++) {
+        ds_put_format(&ds, "%s\n", sorted[i] + 11);
+    }
+    free(sorted);
+    sset_destroy(&lines);
 
     unixctl_command_reply(conn, ds_cstr(&ds));
     ds_destroy(&ds);

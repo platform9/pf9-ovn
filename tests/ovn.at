@@ -10388,6 +10388,113 @@ OVN_CLEANUP([hv])
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([QoS peak rate meters])
+AT_KEYWORDS([ovn OVN-QoS])
+ovn_start
+
+check ovn-nbctl ls-add lsw0
+check ovn-nbctl lsp-add lsw0 lp1
+check ovn-nbctl lsp-add lsw0 lp2
+check ovn-nbctl lsp-set-addresses lp1 f0:00:00:00:00:01
+check ovn-nbctl lsp-set-addresses lp2 f0:00:00:00:00:02
+net_add n1
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+check ovs-vsctl add-port br-int vif1 -- set Interface vif1 external-ids:iface-id=lp1 ofport-request=1
+check ovs-vsctl add-port br-int vif2 -- set Interface vif2 external-ids:iface-id=lp2 ofport-request=2
+wait_for_ports_up lp1 lp2
+
+mark_table=$(ovn-debug lflow-stage-to-oftable ls_in_qos_mark)
+meter_table=$(ovn-debug lflow-stage-to-oftable ls_in_qos_meter)
+
+# meter_of TABLE: prints the meter that the QoS flow in TABLE applies.
+meter_of() {
+    as hv ovs-ofctl -O OpenFlow15 dump-flows br-int table=$1 | \
+        sed -n 's/.*actions=meter:\([[0-9]]*\),.*/\1/p'
+}
+# meter_config ID: prints the band of meter ID.
+meter_config() {
+    as hv ovs-ofctl -O OpenFlow15 dump-meters br-int meter=$1 | grep '^type='
+}
+
+# Without a peak rate there is the one meter with the rate and the burst.
+check ovn-nbctl --wait=hv qos-add lsw0 from-lport 100 'inport == "lp1"' rate=1000 burst=800
+qos_id=$(fetch_column nb:QoS _uuid)
+AT_CHECK([as hv ovs-ofctl -O OpenFlow15 dump-meters br-int | grep -c '^meter='], [0], [1
+])
+AT_CHECK([meter_of $mark_table], [0], [])
+AT_CHECK([meter_config $(meter_of $meter_table)], [0], [dnl
+type=drop rate=1000 burst_size=800
+])
+
+# With a peak rate there is a second meter, in the stage before the first
+# one, so that no flow needs two meters.
+check ovn-nbctl --wait=hv set QoS $qos_id external_ids:pf9-peak-rate=4000
+AT_CHECK([as hv ovs-ofctl -O OpenFlow15 dump-meters br-int | grep -c '^meter='], [0], [2
+])
+AT_CHECK([meter_config $(meter_of $mark_table)], [0], [dnl
+type=drop rate=4000 burst_size=600
+])
+AT_CHECK([meter_config $(meter_of $meter_table)], [0], [dnl
+type=drop rate=1000 burst_size=800
+])
+AT_CHECK([as hv ovs-ofctl -O OpenFlow15 dump-flows br-int | grep -c 'meter:.*meter:'], [1], [0
+])
+
+# ovn-controller tells which port and direction each of the meters is for,
+# for the drop statistics of the meters; the peak meter is the one in the
+# lower logical table.
+mark_ltable=$(ovn-debug lflow-stage-to-ltable ls_in_qos_mark)
+meter_ltable=$(ovn-debug lflow-stage-to-ltable ls_in_qos_meter)
+AT_CHECK([test $mark_ltable -lt $meter_ltable])
+AT_CHECK_UNQUOTED([as hv ovn-appctl -t ovn-controller meter-lflow-list | \
+    sed "s/^$(meter_of $mark_table):/peak:/; s/^$(meter_of $meter_table):/average:/" | sort], [0], [dnl
+average: ingress table=$meter_ltable bands=type=drop rate=1000 burst_size=800: inport == "lp1"
+peak: ingress table=$mark_ltable bands=type=drop rate=4000 burst_size=600: inport == "lp1"
+])
+
+# A packet from lp1 goes through both meters, a packet from lp2 through none.
+AT_CHECK([as hv ovs-appctl ofproto/trace br-int 'in_port=1,dl_src=f0:00:00:00:00:01,dl_dst=f0:00:00:00:00:02' | grep 'Datapath actions' | grep -o meter | wc -l], [0], [2
+])
+AT_CHECK([as hv ovs-appctl ofproto/trace br-int 'in_port=2,dl_src=f0:00:00:00:00:02,dl_dst=f0:00:00:00:00:01' | grep 'Datapath actions' | grep -o meter | wc -l], [0], [0
+])
+
+# Changing the peak rate replaces the peak meter only.
+avg_meter=$(meter_of $meter_table)
+check ovn-nbctl --wait=hv set QoS $qos_id external_ids:pf9-peak-rate=100000
+AT_CHECK([meter_config $(meter_of $mark_table)], [0], [dnl
+type=drop rate=100000 burst_size=1000
+])
+AT_CHECK([test "$(meter_of $meter_table)" = "$avg_meter"])
+AT_CHECK([as hv ovs-ofctl -O OpenFlow15 dump-meters br-int | grep -c '^meter='], [0], [2
+])
+
+# Removing the peak rate removes the peak meter.
+check ovn-nbctl --wait=hv remove QoS $qos_id external_ids pf9-peak-rate
+AT_CHECK([as hv ovs-ofctl -O OpenFlow15 dump-meters br-int | grep -c '^meter='], [0], [1
+])
+AT_CHECK([meter_of $mark_table], [0], [])
+AT_CHECK([meter_config $(meter_of $meter_table)], [0], [dnl
+type=drop rate=1000 burst_size=800
+])
+AT_CHECK_UNQUOTED([as hv ovn-appctl -t ovn-controller meter-lflow-list | sed 's/^[[0-9]]*: //'], [0], [dnl
+ingress table=$meter_ltable bands=type=drop rate=1000 burst_size=800: inport == "lp1"
+])
+
+# A rule for the traffic to a port is in the egress pipeline.
+check ovn-nbctl --wait=hv qos-add lsw0 to-lport 100 'outport == "lp2"' rate=2000
+AT_CHECK([as hv ovn-appctl -t ovn-controller meter-lflow-list | sed 's/^[[0-9]]*: //; s/table=[[0-9]]*/table=N/' | sort], [0], [dnl
+egress table=N bands=type=drop rate=2000: outport == "lp2"
+ingress table=N bands=type=drop rate=1000 burst_size=800: inport == "lp1"
+])
+
+OVN_CLEANUP([hv])
+AT_CLEANUP
+])
+
 AT_SETUP([read-only sb db:ptcp access])
 
 : > .$1.db.~lock~

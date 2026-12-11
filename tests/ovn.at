@@ -24286,6 +24286,121 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([Localnet multicast static flood delivery])
+AT_KEYWORDS([IP-multicast localnet mcast-flood])
+ovn_start
+
+check ovn-nbctl ls-add sw0 \
+    -- set Logical_Switch sw0 other_config:mcast_snoop=true \
+        other_config:mcast_querier=false \
+        other_config:mcast_flood_unregistered=false \
+    -- lsp-add sw0 ln0 -- lsp-set-type ln0 localnet \
+    -- lsp-set-addresses ln0 unknown \
+    -- lsp-set-options ln0 network_name=phys mcast_flood_reports=true
+
+net_add n1
+for hv in 1 2; do
+    sim_add hv$hv
+    as hv$hv
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.0.2.$hv
+    check ovs-vsctl set Open_vSwitch . \
+        external-ids:ovn-bridge-mappings=phys:br-phys
+    for vif in 1 2; do
+        check ovn-nbctl lsp-add sw0 hv$hv-vif$vif \
+            -- lsp-set-addresses hv$hv-vif$vif unknown
+        check ovs-vsctl add-port br-int hv$hv-vif$vif \
+            -- set Interface hv$hv-vif$vif \
+                external-ids:iface-id=hv$hv-vif$vif \
+                options:tx_pcap=hv$hv/vif$vif-tx.pcap \
+                options:rxq_pcap=hv$hv/vif$vif-rx.pcap
+    done
+done
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+OVN_POPULATE_ARP
+
+OVS_WAIT_UNTIL([grep pinctrl hv1/ovn-controller.log | grep -q connected])
+OVS_WAIT_UNTIL([grep pinctrl hv2/ovn-controller.log | grep -q connected])
+
+join_group() {
+    send_igmp_v3_report hv1-vif2 hv1 \
+        000000000001 $(ip_to_hex 10 0 0 1) f9f8 \
+        $(ip_to_hex 239 0 1 68) 04 e9b9 /dev/null
+    send_igmp_v3_report hv2-vif2 hv2 \
+        000000000002 $(ip_to_hex 10 0 0 2) f9f9 \
+        $(ip_to_hex 239 0 1 68) 04 e9b9 /dev/null
+    wait_row_count IGMP_Group 2 address=239.0.1.68
+    check ovn-nbctl --wait=hv sync
+}
+join_group
+
+reset_captures() {
+    for hv in 1 2; do
+        as hv$hv reset_pcap_file br-phys_n1 hv$hv/uplink
+        for vif in 1 2; do
+            as hv$hv reset_pcap_file hv$hv-vif$vif hv$hv/vif$vif
+        done
+    done
+}
+
+send_data() {
+    send_ip_multicast_pkt hv1-vif1 hv1 \
+        000000000001 01005e000144 \
+        $(ip_to_hex 10 0 0 42) $(ip_to_hex 239 0 1 68) 1e 20 ca70 11 \
+        e518e518000a3b3a0000
+}
+
+store_ip_multicast_pkt \
+    000000000001 01005e000144 \
+    $(ip_to_hex 10 0 0 42) $(ip_to_hex 239 0 1 68) 1e 20 ca70 11 \
+    e518e518000a3b3a0000 expected
+: > empty
+
+dnl Exercise flat and VLAN provider networks, including changes to flooding
+dnl while group membership is present. Do not sort -u: duplicates must fail.
+for tag in 0 301; do
+    if test $tag = 0; then
+        check ovn-nbctl clear Logical_Switch_Port ln0 tag
+        cp expected expected-uplink
+    else
+        check ovn-nbctl set Logical_Switch_Port ln0 tag=$tag
+        sed 's/^\(........................\)/\18100012d/' expected > expected-uplink
+    fi
+
+    for flood in true false true; do
+        check ovn-nbctl --wait=hv set Logical_Switch_Port ln0 \
+            options:mcast_flood=$flood
+        reset_captures
+        send_data
+        OVN_CHECK_PACKETS([hv1/uplink-tx.pcap], [expected-uplink])
+        OVN_CHECK_PACKETS([hv1/vif2-tx.pcap], [expected])
+        OVN_CHECK_PACKETS([hv2/vif2-tx.pcap], [expected])
+        OVN_CHECK_PACKETS([hv1/vif1-tx.pcap], [empty])
+        OVN_CHECK_PACKETS([hv2/vif1-tx.pcap], [empty])
+        OVN_CHECK_PACKETS([hv2/uplink-tx.pcap], [empty])
+    done
+
+    dnl Without any learned receivers, the static path must still emit one
+    dnl copy to the fabric, but no VM should receive the multicast packet.
+    check ovn-sbctl ip-multicast-flush sw0
+    wait_row_count IGMP_Group 0 address=239.0.1.68
+    check ovn-nbctl --wait=hv sync
+    reset_captures
+    send_data
+    OVN_CHECK_PACKETS([hv1/uplink-tx.pcap], [expected-uplink])
+    OVN_CHECK_PACKETS([hv1/vif2-tx.pcap], [empty])
+    OVN_CHECK_PACKETS([hv2/vif2-tx.pcap], [empty])
+
+    dnl Restore membership for the next provider-network variant.
+    join_group
+done
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([IGMP external querier])
 AT_KEYWORDS([IP-multicast])
 

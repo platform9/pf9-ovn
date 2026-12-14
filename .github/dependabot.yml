@@ -1,0 +1,14 @@
+# PCD-11796: propose updates to the images that container/Dockerfile pins:
+# the ubuntu base and the kubectl stage.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /container
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    ignore:
+      # Patch releases only: kubectl must stay within one minor version of the
+      # DU's Kubernetes, so a minor bump is a deliberate change.
+      - dependency-name: "*kubectl"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

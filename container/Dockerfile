@@ -1,4 +1,6 @@
-FROM ubuntu:24.04
+# Pinned by digest so every build starts from the same base (PCD-11796).
+# Dependabot (.github/dependabot.yml) proposes the next noble-<date> tag.
+FROM ubuntu:noble-20261120.1@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -49,9 +51,15 @@ RUN p=; for f in /usr/lib/linux-tools/*/perf; do [ -x "$f" ] && p=$f; done \
  && [ -n "$p" ] && ln -s "$p" /usr/local/bin/perf \
  && perf --version
 
+# kubectl is pinned to a release and its checksum (PCD-11796), not whatever
+# stable.txt says on build day. To bump it, change both values; the checksum is at
+# https://dl.k8s.io/release/<version>/bin/linux/amd64/kubectl.sha256.
 # curl -O saves kubectl in the working directory (/ here) and install copies it, so
 # delete the download in the same step or the image keeps a second 62 MB copy.
-RUN curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" \
+ARG KUBECTL_VERSION=v1.37.4
+ARG KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+RUN curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+  && echo "${KUBECTL_SHA256}  kubectl" | sha256sum --check \
   && install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl \
   && rm -f kubectl
  

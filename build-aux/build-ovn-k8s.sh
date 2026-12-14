@@ -16,6 +16,13 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
 
 cd $OVN_K8s
 git config --global --add safe.directory '*'
+# The TeamCity VCS root for pf9-ovn-kubernetes fetches only master, so a tag on a
+# commit that is not merged there yet is absent from the checkout. Fetch it over
+# HTTPS (the repo is public; the build container has no SSH key).
+if ! git rev-parse -q --verify "refs/tags/$OVN_K8S_REF" >/dev/null; then
+    git fetch --no-tags https://github.com/platform9/pf9-ovn-kubernetes.git \
+        "refs/tags/$OVN_K8S_REF:refs/tags/$OVN_K8S_REF"
+fi
 git checkout "$OVN_K8S_REF"
 cd go-controller
 go version

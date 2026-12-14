@@ -72,6 +72,11 @@ static void ovn_multicast_add_ports(struct hmap *mcgroups,
 static void ovn_multicast_add(struct hmap *mcgroups,
                               const struct multicast_group *,
                               struct ovn_port *);
+static struct ovn_multicast *ovn_multicast_ensure(
+    struct hmap *mcgroups, struct ovn_datapath *,
+    const struct multicast_group *);
+static bool ovn_multicast_contains(const struct ovn_multicast *,
+                                   const struct ovn_port *);
 static void ovn_multicast_destroy(struct hmap *mcgroups,
                                   struct ovn_multicast *);
 static void ovn_multicast_update_sbrec(const struct ovn_multicast *,
@@ -234,11 +239,14 @@ build_mcast_groups(struct multicast_igmp_data *data,
                 ovn_multicast_add(&data->mcast_groups, &mc_unknown, op);
             }
 
+            bool relay_peer = false;
+
             /* If this port is connected to a multicast router then add it
              * to the MC_MROUTER_FLOOD group.
              */
             if (op->od->mcast_info.sw.flood_relay && op->peer &&
                 op->peer->od && op->peer->od->mcast_info.rtr.relay) {
+                relay_peer = true;
                 ovn_multicast_add(&data->mcast_groups, &mc_mrouter_flood, op);
             }
 
@@ -247,7 +255,10 @@ build_mcast_groups(struct multicast_igmp_data *data,
              * flooded to statically configured or learned mrouters).
              */
             if (op->mcast_info.flood_reports) {
-                ovn_multicast_add(&data->mcast_groups, &mc_mrouter_flood, op);
+                if (!relay_peer) {
+                    ovn_multicast_add(&data->mcast_groups, &mc_mrouter_flood,
+                                      op);
+                }
                 op->od->mcast_info.sw.flood_reports = true;
             }
 
@@ -258,6 +269,19 @@ build_mcast_groups(struct multicast_igmp_data *data,
                 ovn_multicast_add(&data->mcast_groups, &mc_static, op);
                 op->od->mcast_info.sw.flood_static = true;
             }
+
+            /* With relay, the multicast data goes through MC_STATIC. */
+            if (!op->mcast_info.flood && op->od->mcast_info.sw.flood_relay &&
+                (relay_peer || op->mcast_info.flood_reports)) {
+                ovn_multicast_add(&data->mcast_groups, &mc_static, op);
+            }
+        }
+    }
+
+    /* The relay flows name MC_STATIC, it must exist even if empty. */
+    HMAP_FOR_EACH (od, key_node, ls_datapaths) {
+        if (od->mcast_info.sw.flood_relay && !ovn_datapath_is_stale(od)) {
+            ovn_multicast_ensure(&data->mcast_groups, od, &mc_static);
         }
     }
 
@@ -375,9 +399,12 @@ build_mcast_groups(struct multicast_igmp_data *data,
         if (!strcmp(igmp_group->mcgroup.name, OVN_IGMP_GROUP_MROUTERS)) {
             ovn_igmp_mrouter_aggregate_ports(igmp_group, &data->mcast_groups);
             ovn_igmp_group_destroy(&data->igmp_groups, igmp_group);
-            continue;
         }
+    }
 
+    /* The learned groups skip the MC_STATIC ports, which now include the
+     * learned mrouters. */
+    HMAP_FOR_EACH_SAFE (igmp_group, hmap_node, &data->igmp_groups) {
         if (!ovn_igmp_group_allocate_id(igmp_group)) {
             /* If we ran out of keys just destroy the entry. */
             ovn_igmp_group_destroy(&data->igmp_groups, igmp_group);
@@ -472,10 +499,10 @@ ovn_multicast_find(struct hmap *mcgroups, struct ovn_datapath *datapath,
     return NULL;
 }
 
-static void
-ovn_multicast_add_ports(struct hmap *mcgroups, struct ovn_datapath *od,
-                        const struct multicast_group *group,
-                        struct ovn_port **ports, size_t n_ports)
+/* Returns the group, creating it (empty) if it does not exist. */
+static struct ovn_multicast *
+ovn_multicast_ensure(struct hmap *mcgroups, struct ovn_datapath *od,
+                     const struct multicast_group *group)
 {
     struct ovn_multicast *mc = ovn_multicast_find(mcgroups, od, group);
     if (!mc) {
@@ -487,6 +514,32 @@ ovn_multicast_add_ports(struct hmap *mcgroups, struct ovn_datapath *od,
         mc->allocated_ports = 4;
         mc->ports = xmalloc(mc->allocated_ports * sizeof *mc->ports);
     }
+    return mc;
+}
+
+/* Groups hold the chassis redirect port instead of the port, if it has one. */
+static bool
+ovn_multicast_contains(const struct ovn_multicast *mc,
+                       const struct ovn_port *port)
+{
+    if (!mc) {
+        return false;
+    }
+    for (size_t i = 0; i < mc->n_ports; i++) {
+        if (mc->ports[i] == port ||
+            (port->cr_port && mc->ports[i] == port->cr_port)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+ovn_multicast_add_ports(struct hmap *mcgroups, struct ovn_datapath *od,
+                        const struct multicast_group *group,
+                        struct ovn_port **ports, size_t n_ports)
+{
+    struct ovn_multicast *mc = ovn_multicast_ensure(mcgroups, od, group);
 
     size_t n_ports_total = mc->n_ports + n_ports;
 
@@ -690,11 +743,18 @@ ovn_igmp_mrouter_aggregate_ports(struct ovn_igmp_group *igmp_group,
                                  struct hmap *mcast_groups)
 {
     struct ovn_igmp_group_entry *entry;
+    struct ovn_datapath *od = igmp_group->datapath;
+
+    bool relay = od->nbs && od->mcast_info.sw.flood_relay;
 
     LIST_FOR_EACH_POP (entry, list_node, &igmp_group->entries) {
-        ovn_multicast_add_ports(mcast_groups, igmp_group->datapath,
-                                &mc_mrouter_flood, entry->ports,
-                                entry->n_ports);
+        ovn_multicast_add_ports(mcast_groups, od, &mc_mrouter_flood,
+                                entry->ports, entry->n_ports);
+        if (relay) {
+            /* Duplicates are dropped when the group is written to the SB. */
+            ovn_multicast_add_ports(mcast_groups, od, &mc_static,
+                                    entry->ports, entry->n_ports);
+        }
 
         ovn_igmp_group_destroy_entry(entry);
         free(entry);
@@ -706,24 +766,38 @@ ovn_igmp_group_aggregate_ports(struct ovn_igmp_group *igmp_group,
                                struct hmap *mcast_groups)
 {
     struct ovn_igmp_group_entry *entry;
+    struct ovn_datapath *od = igmp_group->datapath;
+
+    /* The flows name the group, it must exist even if left empty. */
+    ovn_multicast_ensure(mcast_groups, od, &igmp_group->mcgroup);
+
+    /* With relay, the MC_STATIC ports already get the data. */
+    const struct ovn_multicast *mc_st = NULL;
+    if (od->nbs && od->mcast_info.sw.flood_relay) {
+        mc_st = ovn_multicast_find(mcast_groups, od, &mc_static);
+    }
 
     LIST_FOR_EACH_POP (entry, list_node, &igmp_group->entries) {
-        ovn_multicast_add_ports(mcast_groups, igmp_group->datapath,
-                                &igmp_group->mcgroup, entry->ports,
-                                entry->n_ports);
+        for (size_t i = 0; i < entry->n_ports; i++) {
+            if (!ovn_multicast_contains(mc_st, entry->ports[i])) {
+                ovn_multicast_add_ports(mcast_groups, od,
+                                        &igmp_group->mcgroup,
+                                        &entry->ports[i], 1);
+            }
+        }
 
         ovn_igmp_group_destroy_entry(entry);
         free(entry);
     }
 
-    for (size_t i = 0; i < igmp_group->datapath->n_localnet_ports; i++) {
-        struct ovn_port *port = igmp_group->datapath->localnet_ports[i];
+    for (size_t i = 0; i < od->n_localnet_ports; i++) {
+        struct ovn_port *port = od->localnet_ports[i];
 
         /* Flooded ports already receive a copy through MC_STATIC.  As in
          * ovn_igmp_group_get_ports(), exclude them from the learned group
          * to avoid sending the same packet twice through the localnet.
          */
-        if (!port->mcast_info.flood) {
+        if (!port->mcast_info.flood && !ovn_multicast_contains(mc_st, port)) {
             ovn_multicast_add(mcast_groups, &igmp_group->mcgroup, port);
         }
     }

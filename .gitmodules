@@ -1,4 +1,4 @@
 [submodule "ovs"]
 	path = ovs
 	url = git@github.com:platform9/pf9-ovs.git
-        branch = pcd-v2026.12.0
+	branch = pcd-v2026.12.0

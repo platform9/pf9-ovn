@@ -1952,10 +1952,17 @@ output;
         their corresponding multicast group, which <code>ovn-northd</code>
         creates based on learnt <ref table="IGMP_Group" db="OVN_Southbound"/>
         entries.  The flows also forward packets to the
-        <code>MC_MROUTER_FLOOD</code> multicast group, which
-        <code>ovn-nortdh</code> populates with all the logical ports that
-        are connected to logical routers with
-        <ref column="options" table="Logical_Router"/>:mcast_relay='true'.
+        <code>MC_STATIC</code> multicast group if the switch has a logical
+        port with <ref column="options" table="Logical_Switch_Port"/>
+        <code>:mcast_flood='true'</code> or is connected to a logical router
+        with <ref column="options" table="Logical_Router"/>:mcast_relay='true'.
+        In the latter case <code>ovn-northd</code> also adds to
+        <code>MC_STATIC</code> the logical ports that are connected to such
+        routers, the logical ports with
+        <ref column="options" table="Logical_Switch_Port"/>
+        <code>:mcast_flood_reports='true'</code> and the ports learnt as
+        multicast routers, and leaves them out of the learnt multicast
+        groups, so that each port receives a single copy of the packet.
       </li>
 
       <li>
@@ -1977,12 +1984,18 @@ output;
         to the <code>MC_STATIC</code> multicast group, which
         <code>ovn-northd</code> populates with all the logical ports that
         have <ref column="options" table="Logical_Switch_Port"/>
-        <code>:mcast_flood='true'</code>. The flow also forwards
-        unregistered IP multicast traffic to the <code>MC_MROUTER_FLOOD</code>
-        multicast group, which <code>ovn-northd</code> populates with all the
-        logical ports connected to logical routers that have
+        <code>:mcast_flood='true'</code>. If the switch is connected to a
+        logical router that has
         <ref column="options" table="Logical_Router"/>
-        <code>:mcast_relay='true'</code>.
+        <code>:mcast_relay='true'</code>, <code>ovn-northd</code> also adds
+        to <code>MC_STATIC</code> all the logical ports connected to such
+        routers, the logical ports with
+        <ref column="options" table="Logical_Switch_Port"/>
+        <code>:mcast_flood_reports='true'</code> and the ports learnt as
+        multicast routers, so that the flow forwards unregistered IP multicast
+        traffic to them as well.  The <code>MC_MROUTER_FLOOD</code> multicast
+        group, which holds the same ports, is only used to forward IGMP/MLD
+        reports.
       </li>
 
       <li>

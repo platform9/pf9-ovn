@@ -9678,23 +9678,14 @@ build_mcast_flood_lswitch(struct ovn_datapath *od, struct lflow_table *lflows,
      * If configured to flood unregistered traffic this will be
      * handled by the L2 multicast flow.
      */
-    if (mcast_sw_info->flood_relay) {
-        ds_put_cstr(actions,
-                    "clone { "
-                        "outport = \""MC_MROUTER_FLOOD"\"; "
-                        "output; "
-                    "}; ");
-    }
 
-    if (mcast_sw_info->flood_static) {
+    /* MC_STATIC also holds the relay ports (see build_mcast_groups()). */
+    if (mcast_sw_info->flood_static || mcast_sw_info->flood_relay) {
         ds_put_cstr(actions, "outport =\""MC_STATIC"\"; output;");
-    }
-
-    /* Explicitly drop the traffic if relay or static flooding
-     * is not configured.
-     */
-    if (!mcast_sw_info->flood_relay &&
-        !mcast_sw_info->flood_static) {
+    } else {
+        /* Explicitly drop the traffic if relay or static flooding
+         * is not configured.
+         */
         ds_put_cstr(actions, debug_drop_action());
     }
 
@@ -9763,15 +9754,8 @@ build_lswitch_ip_mcast_igmp_mld(struct ovn_igmp_group *igmp_group,
                       igmp_group->mcgroup.name);
     }
 
-    /* Also flood traffic to all multicast routers with relay enabled. */
-    if (mcast_sw_info->flood_relay) {
-        ds_put_cstr(actions,
-                    "clone { "
-                        "outport = \""MC_MROUTER_FLOOD "\"; "
-                        "output; "
-                    "};");
-    }
-    if (mcast_sw_info->flood_static) {
+    /* MC_STATIC also holds the relay ports (see build_mcast_groups()). */
+    if (mcast_sw_info->flood_static || mcast_sw_info->flood_relay) {
         ds_put_cstr(actions,
                     "clone { "
                         "outport =\""MC_STATIC"\"; "

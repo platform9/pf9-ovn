@@ -4766,6 +4766,11 @@ static void init_physical_ctx(struct engine_node *node,
                 engine_get_input("SB_port_binding", node),
                 "datapath");
 
+    struct ovsdb_idl_index *sbrec_multicast_group_by_name_datapath =
+        engine_ovsdb_node_get_index(
+                engine_get_input("SB_multicast_group", node),
+                "name_datapath");
+
     const struct sbrec_multicast_group_table *multicast_group_table =
         EN_OVSDB_GET(engine_get_input("SB_multicast_group", node));
 
@@ -4805,6 +4810,8 @@ static void init_physical_ctx(struct engine_node *node,
     parse_encap_ips(ovs_table, &p_ctx->n_encap_ips, &p_ctx->encap_ips);
     p_ctx->sbrec_port_binding_by_name = sbrec_port_binding_by_name;
     p_ctx->sbrec_port_binding_by_datapath = sbrec_port_binding_by_datapath;
+    p_ctx->sbrec_multicast_group_by_name_datapath
+        = sbrec_multicast_group_by_name_datapath;
     p_ctx->port_binding_table = port_binding_table;
     p_ctx->ovs_interface_table = ovs_interface_table;
     p_ctx->mc_group_table = multicast_group_table;
@@ -4825,6 +4832,7 @@ static void init_physical_ctx(struct engine_node *node,
 
     pflow_output_get_debug(node, &p_ctx->debug);
     sset_init(&p_ctx->reprocessed_pbs);
+    hmapx_init(&p_ctx->reprocessed_mc_groups);
 }
 
 static void
@@ -4835,6 +4843,7 @@ destroy_physical_ctx(struct physical_ctx *p_ctx)
     }
     free(p_ctx->encap_ips);
     sset_destroy(&p_ctx->reprocessed_pbs);
+    hmapx_destroy(&p_ctx->reprocessed_mc_groups);
 }
 
 static void *

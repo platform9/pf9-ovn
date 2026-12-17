@@ -25,6 +25,7 @@
  * two pipelines.
  */
 
+#include "hmapx.h"
 #include "openvswitch/meta-flow.h"
 
 struct hmap;
@@ -51,6 +52,7 @@ struct physical_debug {
 struct physical_ctx {
     struct ovsdb_idl_index *sbrec_port_binding_by_name;
     struct ovsdb_idl_index *sbrec_port_binding_by_datapath;
+    struct ovsdb_idl_index *sbrec_multicast_group_by_name_datapath;
     const struct sbrec_port_binding_table *port_binding_table;
     const struct ovsrec_interface_table *ovs_interface_table;
     const struct sbrec_multicast_group_table *mc_group_table;
@@ -73,6 +75,10 @@ struct physical_ctx {
     /* Set of port binding names that have been already reprocessed during
      * the I-P run. */
     struct sset reprocessed_pbs;
+
+    /* Set of 'struct sbrec_multicast_group' that have been already reprocessed
+     * because of router port changes during the I-P run. */
+    struct hmapx reprocessed_mc_groups;
 };
 
 void physical_register_ovs_idl(struct ovsdb_idl *);

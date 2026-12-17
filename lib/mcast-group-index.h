@@ -20,6 +20,10 @@ struct ovsdb_idl;
 
 struct sbrec_datapath_binding;
 
+/* Name of the logical switch group that contains all enabled ports, including
+ * the ones towards logical routers (tunnel key OVN_MCAST_FLOOD_TUNNEL_KEY). */
+#define MC_FLOOD "_MC_flood"
+
 #define OVN_MIN_MULTICAST 32768
 #define OVN_MAX_MULTICAST 65535
 

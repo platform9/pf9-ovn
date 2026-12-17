@@ -2121,6 +2121,34 @@ mc_ofctrl_add_flow(const struct sbrec_multicast_group *mc,
     *pflow_index = flow_index;
 }
 
+/* Returns true if 'port', a logical switch patch port, leads to a distributed
+ * gateway port whose chassisredirect port is not resident on 'chassis'.
+ *
+ * Returns false if that can't be determined, e.g., because the records of the
+ * router are not available (yet), so that callers keep on using the port. */
+static bool
+is_patch_to_nonresident_dgp(
+    struct ovsdb_idl_index *sbrec_port_binding_by_name,
+    const struct sbrec_chassis *chassis,
+    const struct sset *active_tunnels,
+    const struct sbrec_port_binding *port)
+{
+    const struct sbrec_port_binding *peer =
+        get_binding_peer(sbrec_port_binding_by_name, port);
+    if (!peer) {
+        return false;
+    }
+
+    /* Fully distributed router ports don't have a chassisredirect port. */
+    const char *crp = smap_get(&peer->options, "chassis-redirect-port");
+    if (!crp || !lport_lookup_by_name(sbrec_port_binding_by_name, crp)) {
+        return false;
+    }
+
+    return !lport_is_chassis_resident(sbrec_port_binding_by_name, chassis,
+                                      active_tunnels, crp);
+}
+
 static void
 consider_mc_group(struct ovsdb_idl_index *sbrec_port_binding_by_name,
                   enum mf_field_id mff_ovn_geneve,
@@ -2129,6 +2157,7 @@ consider_mc_group(struct ovsdb_idl_index *sbrec_port_binding_by_name,
                   struct shash *local_bindings,
                   struct simap *patch_ofports,
                   const struct sbrec_chassis *chassis,
+                  const struct sset *active_tunnels,
                   const struct sbrec_multicast_group *mc,
                   const struct hmap *chassis_tunnels,
                   struct ovn_desired_flow_table *flow_table)
@@ -2157,6 +2186,10 @@ consider_mc_group(struct ovsdb_idl_index *sbrec_port_binding_by_name,
      *      is in case of transit switches (used by OVN-IC).  We need
      *      patch ports to be processed on the remote side, after
      *      crossing the AZ boundary.
+     *
+     *      Patch ports towards distributed gateway ports that are not
+     *      resident on this chassis are skipped when flooding on a switch
+     *      with a localnet port, see 'skip_nonresident_dgps' below.
      *
      *    - For chassisredirect ports, add actions to 'ofpacts' to
      *      set the output port to be the router patch port for which
@@ -2281,6 +2314,21 @@ consider_mc_group(struct ovsdb_idl_index *sbrec_port_binding_by_name,
     }
 
     bool has_vtep = get_vtep_port(local_datapaths, mc->datapath->tunnel_key);
+
+    /* On a switch with a localnet port every chassis receives the flooded
+     * packet through the physical network and runs it through its own copy of
+     * this group.  It is then enough for each chassis to deliver the packet to
+     * the gateway routers it hosts.  With hundreds of routers attached to the
+     * switch, running all their pipelines on every chassis is expensive and
+     * might exceed the OVS resubmit limit, dropping the packet.
+     *
+     * Without a localnet port the patch ports are only processed on the source
+     * chassis, so none of them can be skipped. */
+    bool skip_nonresident_dgps =
+        mc->tunnel_key == OVN_MCAST_FLOOD_TUNNEL_KEY
+        && !ldp->is_transit_switch && !has_vtep
+        && get_localnet_port(local_datapaths, mc->datapath->tunnel_key);
+
     uint32_t reverse_ramp_flow_index = MC_BUF_START_ID;
     flow_index = MC_BUF_START_ID;
 
@@ -2302,7 +2350,11 @@ consider_mc_group(struct ovsdb_idl_index *sbrec_port_binding_by_name,
         }
 
         if (!strcmp(port->type, "patch")) {
-            if (!ldp->is_transit_switch) {
+            if (!ldp->is_transit_switch
+                && !(skip_nonresident_dgps
+                     && is_patch_to_nonresident_dgp(sbrec_port_binding_by_name,
+                                                    chassis, active_tunnels,
+                                                    port))) {
                 local_output_pb(port->tunnel_key, &remote_ofpacts);
                 local_output_pb(port->tunnel_key, &remote_ofpacts_ramp);
             }
@@ -2373,6 +2425,67 @@ physical_eval_port_binding(struct physical_ctx *p_ctx,
     ofpbuf_uninit(&ofpacts);
 }
 
+/* The contents of the flood group of a logical switch depend on where the
+ * distributed gateway ports attached to it are resident, see
+ * consider_mc_group().  The Multicast_Group record doesn't change when a
+ * gateway moves, so reprocess the group when the port binding 'pb' of a router
+ * port, of its chassisredirect port or of the switch port attached to it
+ * changes.
+ *
+ * Each group is reprocessed at most once per I-P run: the IDL already contains
+ * all the changes of the run when the first one is handled. */
+static void
+physical_reprocess_flood_group(const struct sbrec_port_binding *pb,
+                               struct physical_ctx *p_ctx,
+                               struct ovn_desired_flow_table *flow_table)
+{
+    const struct sbrec_port_binding *patch_pb = pb;
+
+    if (!strcmp(pb->type, "chassisredirect")) {
+        const char *distributed_port = smap_get(&pb->options,
+                                                "distributed-port");
+        patch_pb = distributed_port
+                   ? lport_lookup_by_name(p_ctx->sbrec_port_binding_by_name,
+                                          distributed_port)
+                   : NULL;
+    }
+    if (!patch_pb || strcmp(patch_pb->type, "patch")) {
+        return;
+    }
+
+    /* 'patch_pb' can be either side of the patch.  Only logical switches have
+     * a flood group. */
+    const struct sbrec_port_binding *pbs[] = {
+        patch_pb,
+        get_binding_peer(p_ctx->sbrec_port_binding_by_name, patch_pb),
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(pbs); i++) {
+        if (!pbs[i]
+            || !get_localnet_port(p_ctx->local_datapaths,
+                                  pbs[i]->datapath->tunnel_key)) {
+            continue;
+        }
+
+        const struct sbrec_multicast_group *mc = mcast_group_lookup(
+            p_ctx->sbrec_multicast_group_by_name_datapath, MC_FLOOD,
+            pbs[i]->datapath);
+        if (!mc || !hmapx_add(&p_ctx->reprocessed_mc_groups,
+                              CONST_CAST(struct sbrec_multicast_group *,
+                                         mc))) {
+            continue;
+        }
+
+        ofctrl_remove_flows(flow_table, &mc->header_.uuid);
+        consider_mc_group(p_ctx->sbrec_port_binding_by_name,
+                          p_ctx->mff_ovn_geneve, p_ctx->ct_zones,
+                          p_ctx->local_datapaths, p_ctx->local_bindings,
+                          p_ctx->patch_ofports, p_ctx->chassis,
+                          p_ctx->active_tunnels,
+                          mc, p_ctx->chassis_tunnels,
+                          flow_table);
+    }
+}
+
 bool
 physical_handle_flows_for_lport(const struct sbrec_port_binding *pb,
                                 bool removed, struct physical_ctx *p_ctx,
@@ -2424,6 +2537,8 @@ physical_handle_flows_for_lport(const struct sbrec_port_binding *pb,
         }
     }
 
+    physical_reprocess_flood_group(pb, p_ctx, flow_table);
+
     return true;
 }
 
@@ -2460,14 +2575,14 @@ physical_handle_mc_group_changes(struct physical_ctx *p_ctx,
         if (sbrec_multicast_group_is_deleted(mc)) {
             ofctrl_remove_flows(flow_table, &mc->header_.uuid);
         } else {
-            if (!sbrec_multicast_group_is_new(mc)) {
-                ofctrl_remove_flows(flow_table, &mc->header_.uuid);
-            }
+            /* Flows might exist even for a new group, if it was already
+             * processed by physical_reprocess_flood_group(). */
+            ofctrl_remove_flows(flow_table, &mc->header_.uuid);
             consider_mc_group(p_ctx->sbrec_port_binding_by_name,
                               p_ctx->mff_ovn_geneve, p_ctx->ct_zones,
                               p_ctx->local_datapaths, p_ctx->local_bindings,
                               p_ctx->patch_ofports,
-                              p_ctx->chassis, mc,
+                              p_ctx->chassis, p_ctx->active_tunnels, mc,
                               p_ctx->chassis_tunnels,
                               flow_table);
         }
@@ -2523,6 +2638,7 @@ physical_run(struct physical_ctx *p_ctx,
                           p_ctx->mff_ovn_geneve, p_ctx->ct_zones,
                           p_ctx->local_datapaths, p_ctx->local_bindings,
                           p_ctx->patch_ofports, p_ctx->chassis,
+                          p_ctx->active_tunnels,
                           mc, p_ctx->chassis_tunnels,
                           flow_table);
     }

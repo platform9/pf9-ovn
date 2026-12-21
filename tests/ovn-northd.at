@@ -13509,6 +13509,177 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Multicast relay: data through _MC_static, reports through _MC_mrouter_flood])
+AT_KEYWORDS([IP-multicast mcast-relay mcast-flood])
+
+ovn_start
+
+dnl With a relay router the data goes through _MC_static only, and
+dnl _MC_mrouter_flood is left for the reports.
+check ovn-nbctl ls-add sw0
+check ovn-nbctl set Logical_Switch sw0 \
+    other_config:mcast_snoop=true other_config:mcast_querier=false
+for p in v1 v2 vr; do
+    check ovn-nbctl lsp-add sw0 $p
+done
+check ovn-nbctl set Logical_Switch_Port vr options:mcast_flood_reports=true
+check ovn-nbctl lsp-add sw0 ln1 \
+    -- lsp-set-type ln1 localnet \
+    -- lsp-set-addresses ln1 unknown \
+    -- lsp-set-options ln1 network_name=phys1 mcast_flood=true \
+                           mcast_flood_reports=true
+check ovn-nbctl lsp-add sw0 ln2 \
+    -- lsp-set-type ln2 localnet \
+    -- lsp-set-addresses ln2 unknown \
+    -- lsp-set-options ln2 network_name=phys2 mcast_flood_reports=true
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:01:00 10.0.0.254/24
+check ovn-nbctl lsp-add sw0 sw0-lr \
+    -- lsp-set-type sw0-lr router \
+    -- lsp-set-addresses sw0-lr router \
+    -- lsp-set-options sw0-lr router-port=lr0-sw0
+check ovn-sbctl chassis-add hv1 geneve 192.0.2.1
+check ovn-nbctl --wait=sb sync
+
+dp=$(fetch_column Datapath_Binding _uuid external_ids:name=sw0)
+chassis=$(fetch_column Chassis _uuid name=hv1)
+v1=$(fetch_column Port_Binding _uuid logical_port=v1)
+v2=$(fetch_column Port_Binding _uuid logical_port=v2)
+vr=$(fetch_column Port_Binding _uuid logical_port=vr)
+ln1=$(fetch_column Port_Binding _uuid logical_port=ln1)
+ln2=$(fetch_column Port_Binding _uuid logical_port=ln2)
+lr=$(fetch_column Port_Binding _uuid logical_port=sw0-lr)
+
+dnl The priority-80 and priority-90 multicast flows of sw0, one line each.
+mcast_flows() {
+    ovn-sbctl lflow-list sw0 | grep ls_in_l2_lkup | \
+        grep -E 'priority=(80|90)' | grep -E 'ip4.mcast|ip4.dst|ip6.dst' | \
+        ovn_strip_lflows
+}
+
+dnl exp_flows MODE GROUP...: MODE is "static" if the flows send to _MC_static.
+exp_flows() {
+    local mode=$1 pre g ip; shift
+    if test $mode = static; then
+        echo '  table=??(ls_in_l2_lkup      ), priority=80   , match=(ip4.mcast || ip6.mcast), action=(outport ="_MC_static"; output;)'
+        pre='clone { outport ="_MC_static"; output; };'
+    else
+        echo '  table=??(ls_in_l2_lkup      ), priority=80   , match=(ip4.mcast || ip6.mcast), action=(drop;)'
+        pre=''
+    fi
+    for g in "$@"; do
+        case $g in *:*) ip=ip6;; *) ip=ip4;; esac
+        echo "  table=??(ls_in_l2_lkup      ), priority=90   , match=(eth.mcast && $ip && $ip.dst == $g ), action=(${pre}outport = \"$g\"; output; )"
+    done
+}
+
+check_flows() {
+    local mode=$1; shift
+    exp_flows $mode "$@" | sort > expflows
+    mcast_flows > flows
+    AT_CHECK([diff -u expflows flows])
+}
+
+dnl check_groups MROUTER_FLOOD STATIC LEARNED: empty STATIC = no group.
+check_groups() {
+    check_column "$1" Multicast_Group ports name=_MC_mrouter_flood datapath=$dp
+    if test -n "$2"; then
+        check_column "$2" Multicast_Group ports name=_MC_static datapath=$dp
+    else
+        check_row_count Multicast_Group 0 name=_MC_static datapath=$dp
+    fi
+    check_column "$3" Multicast_Group ports name=239.0.1.68 datapath=$dp
+    check_column "$3" Multicast_Group ports name='"ff05::1234"' datapath=$dp
+}
+
+check_groups_after_recompute() {
+    ovn-sbctl list Multicast_Group | sort > mg_before
+    check as northd ovn-appctl -t ovn-northd inc-engine/recompute
+    check ovn-nbctl --wait=sb sync
+    ovn-sbctl list Multicast_Group | sort > mg_after
+    AT_CHECK([diff mg_before mg_after])
+}
+
+dnl A. No relay.
+for group in 239.0.1.68 ff05::1234; do
+    check_uuid ovn-sbctl create IGMP_Group address=\"$group\" \
+        datapath=$dp chassis=$chassis chassis_name=hv1 \
+        ports="$v1,$vr,$ln1,$ln2"
+done
+wait_column "$v1 $vr $ln2" Multicast_Group ports name=239.0.1.68 datapath=$dp
+wait_column "$v1 $vr $ln2" Multicast_Group ports name='"ff05::1234"' \
+    datapath=$dp
+check_groups "$ln1 $ln2 $vr" "$ln1" "$v1 $vr $ln2"
+check_flows static 239.0.1.68 ff05::1234
+check_groups_after_recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+dnl B. Relay on.
+check ovn-nbctl --wait=sb set Logical_Router lr0 options:mcast_relay=true
+wait_column "$ln1 $ln2 $vr $lr" Multicast_Group ports name=_MC_static \
+    datapath=$dp
+wait_column "$v1" Multicast_Group ports name=239.0.1.68 datapath=$dp
+wait_column "$v1" Multicast_Group ports name='"ff05::1234"' datapath=$dp
+check_groups "$ln1 $ln2 $vr $lr" "$ln1 $ln2 $vr $lr" "$v1"
+check_flows static 239.0.1.68 ff05::1234
+check_groups_after_recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+dnl C. Learned mrouter: the flows don't change.
+mcast_flows > flows_before
+check_uuid ovn-sbctl create IGMP_Group address=mrouters \
+    datapath=$dp chassis=$chassis chassis_name=hv1 ports="$v2"
+wait_column "$ln1 $ln2 $vr $lr $v2" Multicast_Group ports \
+    name=_MC_mrouter_flood datapath=$dp
+wait_column "$ln1 $ln2 $vr $lr $v2" Multicast_Group ports name=_MC_static \
+    datapath=$dp
+check_groups "$ln1 $ln2 $vr $lr $v2" "$ln1 $ln2 $vr $lr $v2" "$v1"
+mcast_flows > flows_after
+AT_CHECK([diff flows_before flows_after])
+check_flows static 239.0.1.68 ff05::1234
+check_groups_after_recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+dnl D. Learned group left empty, it must still exist.
+for group in 239.0.1.99 ff05::99; do
+    check_uuid ovn-sbctl create IGMP_Group address=\"$group\" \
+        datapath=$dp chassis=$chassis chassis_name=hv1 ports="$ln2"
+done
+wait_row_count Multicast_Group 1 name=239.0.1.99 datapath=$dp
+wait_row_count Multicast_Group 1 name='"ff05::99"' datapath=$dp
+check_column "" Multicast_Group ports name=239.0.1.99 datapath=$dp
+check_column "" Multicast_Group ports name='"ff05::99"' datapath=$dp
+check_groups "$ln1 $ln2 $vr $lr $v2" "$ln1 $ln2 $vr $lr $v2" "$v1"
+check_flows static 239.0.1.68 ff05::1234 239.0.1.99 ff05::99
+check_groups_after_recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+dnl E. No mcast_flood port: relay alone sends to _MC_static.
+check ovn-nbctl --wait=sb set Logical_Switch_Port ln1 options:mcast_flood=false
+check_groups "$ln1 $ln2 $vr $lr $v2" "$ln1 $ln2 $vr $lr $v2" "$v1"
+check_column "" Multicast_Group ports name=239.0.1.99 datapath=$dp
+check_column "" Multicast_Group ports name='"ff05::99"' datapath=$dp
+check_flows static 239.0.1.68 ff05::1234 239.0.1.99 ff05::99
+check_groups_after_recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+dnl No flow refers to _MC_mrouter_flood.
+AT_CHECK([ovn-sbctl lflow-list sw0 | grep -c _MC_mrouter_flood], [1], [0
+])
+
+dnl F. Relay off again.
+check ovn-nbctl --wait=sb remove Logical_Router lr0 options mcast_relay
+check_groups "$ln1 $ln2 $vr $v2" "" "$v1 $vr $ln1 $ln2"
+check_column "$ln1 $ln2" Multicast_Group ports name=239.0.1.99 datapath=$dp
+check_column "$ln1 $ln2" Multicast_Group ports name='"ff05::99"' datapath=$dp
+check_flows plain 239.0.1.68 ff05::1234 239.0.1.99 ff05::99
+check_groups_after_recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([PCD-4343 live migration incremental processing])
 ovn_start
 

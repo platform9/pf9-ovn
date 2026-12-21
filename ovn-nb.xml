@@ -1320,7 +1320,12 @@
         <column name="options" key="mcast_flood_reports"
                 type='{"type": "boolean"}'>
           If set to <code>true</code>, multicast reports are unconditionally
-          forwarded to the specific port.  Default: <code>false</code>.
+          forwarded to the specific port.  If the logical switch is connected
+          to a logical router with
+          <ref table="Logical_Router" column="options"/>:mcast_relay set to
+          <code>true</code>, the port also receives all the IP multicast
+          traffic of the switch.
+          Default: <code>false</code>.
         </column>
       </group>
 

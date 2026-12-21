@@ -2141,12 +2141,25 @@ is_patch_to_nonresident_dgp(
 
     /* Fully distributed router ports don't have a chassisredirect port. */
     const char *crp = smap_get(&peer->options, "chassis-redirect-port");
-    if (!crp || !lport_lookup_by_name(sbrec_port_binding_by_name, crp)) {
+    if (!crp) {
         return false;
     }
 
-    return !lport_is_chassis_resident(sbrec_port_binding_by_name, chassis,
-                                      active_tunnels, crp);
+    const struct sbrec_port_binding *crp_pb =
+        lport_lookup_by_name(sbrec_port_binding_by_name, crp);
+    if (!crp_pb) {
+        return false;
+    }
+
+    /* Use the same definition of "resident" as the logical flows
+     * (is_chassis_resident_cb() in lflow.c) and as the claim logic in
+     * binding.c (consider_ha_lport()) */
+    if (!ha_chassis_group_contains(crp_pb->ha_chassis_group, chassis)) {
+        return true;
+    }
+
+    return !ha_chassis_group_is_active(crp_pb->ha_chassis_group,
+                                       active_tunnels, chassis);
 }
 
 static void

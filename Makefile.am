@@ -100,6 +100,7 @@ EXTRA_DIST = \
 	.github/workflows/test.yml \
 	.github/workflows/ovn-kubernetes.yml \
 	.github/workflows/ovn-fake-multinode-tests.yml \
+	.github/dependabot.yml \
 	.readthedocs.yaml \
 	boot.sh \
 	container/Dockerfile \

@@ -1,0 +1,8 @@
+# PCD-11796: propose updates to the pinned base image of the pf9-ovn container.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /container
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2

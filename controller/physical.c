@@ -2151,9 +2151,11 @@ is_patch_to_nonresident_dgp(
         return false;
     }
 
-    /* Use the same definition of "resident" as the logical flows
-     * (is_chassis_resident_cb() in lflow.c) and as the claim logic in
-     * binding.c (consider_ha_lport()) */
+    /* Same definition of "resident" as in lflow.c and binding.c: member and
+     * active member of the HA chassis group.  Don't require crp_pb->chassis,
+     * which is set only after the claim reaches the SB DB.  The membership
+     * test is cheap, and it excludes most chassis from the costly ordering
+     * done by ha_chassis_group_is_active(). */
     if (!ha_chassis_group_contains(crp_pb->ha_chassis_group, chassis)) {
         return true;
     }
@@ -2499,9 +2501,49 @@ physical_reprocess_flood_group(const struct sbrec_port_binding *pb,
     }
 }
 
+/* Returns true if the change of the tracked port binding 'pb' requires
+ * rebuilding the flood group of its switch.  consider_mc_group() reads only
+ * the type, tunnel key, datapath and options of the patch ports, and the HA
+ * chassis group of the chassisredirect port.  Other columns, e.g.,
+ * 'nat_addresses', don't matter.
+ *
+ * The 'chassis' of a chassisredirect port is not read either, but changing it
+ * signals that the gateway moved.  That can only change the residency on
+ * members of the HA chassis group. */
+static bool
+flood_group_reprocess_needed(const struct sbrec_port_binding *pb,
+                             bool removed,
+                             const struct physical_ctx *p_ctx)
+{
+    if (removed || sbrec_port_binding_is_new(pb)) {
+        return true;
+    }
+
+    if (sbrec_port_binding_is_updated(pb, SBREC_PORT_BINDING_COL_TYPE)
+        || sbrec_port_binding_is_updated(pb, SBREC_PORT_BINDING_COL_OPTIONS)
+        || sbrec_port_binding_is_updated(pb, SBREC_PORT_BINDING_COL_DATAPATH)
+        || sbrec_port_binding_is_updated(pb,
+                                         SBREC_PORT_BINDING_COL_TUNNEL_KEY)
+        || sbrec_port_binding_is_updated(
+               pb, SBREC_PORT_BINDING_COL_HA_CHASSIS_GROUP)) {
+        return true;
+    }
+
+    if (!strcmp(pb->type, "chassisredirect")
+        && sbrec_port_binding_is_updated(pb,
+                                         SBREC_PORT_BINDING_COL_CHASSIS)) {
+        return ha_chassis_group_contains(pb->ha_chassis_group, p_ctx->chassis);
+    }
+
+    return false;
+}
+
+/* 'columns_tracked' tells if the "updated" flags of 'pb' are valid.  If not,
+ * the flood group is always rebuilt. */
 bool
 physical_handle_flows_for_lport(const struct sbrec_port_binding *pb,
-                                bool removed, struct physical_ctx *p_ctx,
+                                bool removed, bool columns_tracked,
+                                struct physical_ctx *p_ctx,
                                 struct ovn_desired_flow_table *flow_table)
 {
     if (!strcmp(pb->type, "vtep")) {
@@ -2550,7 +2592,9 @@ physical_handle_flows_for_lport(const struct sbrec_port_binding *pb,
         }
     }
 
-    physical_reprocess_flood_group(pb, p_ctx, flow_table);
+    if (!columns_tracked || flood_group_reprocess_needed(pb, removed, p_ctx)) {
+        physical_reprocess_flood_group(pb, p_ctx, flow_table);
+    }
 
     return true;
 }

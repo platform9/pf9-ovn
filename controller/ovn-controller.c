@@ -4920,7 +4920,7 @@ pflow_output_if_status_mgr_handler(struct engine_node *node,
         } else {
             /* If any multichassis ports, update flows for the port. */
             bool removed = sbrec_port_binding_is_deleted(pb);
-            if (!physical_handle_flows_for_lport(pb, removed, &p_ctx,
+            if (!physical_handle_flows_for_lport(pb, removed, false, &p_ctx,
                                                  &pfo->flow_table)) {
                 destroy_physical_ctx(&p_ctx);
                 return false;
@@ -4958,7 +4958,7 @@ pflow_output_sb_port_binding_handler(struct engine_node *node,
             return false;
         }
         bool removed = sbrec_port_binding_is_deleted(pb);
-        if (!physical_handle_flows_for_lport(pb, removed, &p_ctx,
+        if (!physical_handle_flows_for_lport(pb, removed, true, &p_ctx,
                                              &pfo->flow_table)) {
             destroy_physical_ctx(&p_ctx);
             return false;
@@ -5028,8 +5028,8 @@ pflow_output_runtime_data_handler(struct engine_node *node, void *data)
             struct tracked_lport *lport = shash_node->data;
             bool removed =
                 lport->tracked_type == TRACKED_RESOURCE_REMOVED ? true: false;
-            if (!physical_handle_flows_for_lport(lport->pb, removed, &p_ctx,
-                                                 &pfo->flow_table)) {
+            if (!physical_handle_flows_for_lport(lport->pb, removed, false,
+                                                 &p_ctx, &pfo->flow_table)) {
                 destroy_physical_ctx(&p_ctx);
                 return false;
             }
@@ -5092,7 +5092,7 @@ pflow_output_activated_ports_handler(struct engine_node *node, void *data)
             sbrec_datapath_binding_by_key, sbrec_port_binding_by_key,
             pp->dp_key, pp->port_key);
         if (pb) {
-            if (!physical_handle_flows_for_lport(pb, false, &p_ctx,
+            if (!physical_handle_flows_for_lport(pb, false, false, &p_ctx,
                                                  &pfo->flow_table)) {
                 destroy_physical_ctx(&p_ctx);
                 return false;

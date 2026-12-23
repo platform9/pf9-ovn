@@ -23,10 +23,10 @@
 #include "openvswitch/hmap.h"
 
 /* OVN includes. */
+#include "lib/mcast-group-index.h"
 #include "lib/ovn-sb-idl.h"
 #include "northd.h"
 
-#define MC_FLOOD "_MC_flood"
 #define MC_MROUTER_FLOOD "_MC_mrouter_flood"
 #define MC_STATIC "_MC_static"
 #define MC_UNKNOWN "_MC_unknown"

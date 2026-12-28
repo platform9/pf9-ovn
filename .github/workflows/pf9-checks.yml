@@ -1,0 +1,110 @@
+name: PF9 checks
+
+on:
+  push:
+    branches:
+      - main
+      - 'pcd-v*'
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# No job uploads artifacts or caches, to keep storage use at zero.
+jobs:
+  scripts:
+    name: PF9 script tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Packaging version tests
+        run: bash build-aux/build-common-version-test.sh
+
+      - name: ovn-host removal cleanup test
+        run: bash tests/ovn-host-prerm-cleanup-test.sh
+
+  debs:
+    name: debs ${{ matrix.os }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: u22, image: 'ubuntu:22.04', arch: amd64, runner: ubuntu-24.04 }
+          - { os: u24, image: 'ubuntu:24.04', arch: amd64, runner: ubuntu-24.04 }
+          - { os: u24, image: 'ubuntu:24.04', arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pf9-ovn
+
+      - name: Build debs
+        run: |
+          docker run --rm -v "$PWD":/w -w /w ${{ matrix.image }} \
+              bash pf9-ovn/.ci/pf9-build-debs.sh ${{ matrix.os }}
+
+      - name: Install debs on a clean system
+        run: |
+          docker run --rm -v "$PWD/pkgs/${{ matrix.os }}":/pkgs:ro \
+              -e DEBIAN_FRONTEND=noninteractive ${{ matrix.image }} \
+              bash -ec 'apt-get update -qq
+                        apt-get install -y -qq /pkgs/*.deb
+                        ovn-northd --version
+                        ovn-controller --version'
+
+      # The control plane image is built from the u24 amd64 debs only.
+      - name: Build ovn-kube-util
+        if: matrix.os == 'u24' && matrix.arch == 'amd64'
+        run: |
+          # Same tag as build-aux/build-ovn-k8s.sh.
+          tag=$(sed -n 's/^git checkout //p' pf9-ovn/build-aux/build-ovn-k8s.sh)
+          git clone -q --depth 1 --branch "$tag" \
+              https://github.com/platform9/pf9-ovn-kubernetes.git
+          docker run --rm -v "$PWD":/w -w /w golang:1.24 \
+              bash pf9-ovn/build-aux/build-ovn-k8s.sh
+
+      - name: Build control plane image
+        if: matrix.os == 'u24' && matrix.arch == 'amd64'
+        run: |
+          cp -r pkgs pf9-ovn/container/
+          mkdir -p pf9-ovn/container/debug/u24-dbgsym
+          DOCKER_BUILDKIT=1 docker build -t pf9-ovn:ci pf9-ovn/container
+
+      - name: Start ovn-northd in the image
+        if: matrix.os == 'u24' && matrix.arch == 'amd64'
+        run: |
+          docker run --rm -v "$PWD/pf9-ovn/.ci":/ci:ro --entrypoint bash \
+              pf9-ovn:ci /ci/pf9-image-smoke.sh
+
+  arm64-unit-tests:
+    name: unit tests arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y automake libtool libssl-dev libunbound-dev \
+              libunwind-dev python3-sphinx python3-scapy ncat
+
+      - name: Build OVS
+        run: ./boot.sh && ./configure && make -j"$(nproc)"
+        working-directory: ovs
+
+      - name: Build OVN and run unit tests
+        run: |
+          ./boot.sh && ./configure
+          make -j"$(nproc)"
+          make check TESTSUITEFLAGS="-j$(nproc)" RECHECK=yes
+
+      - name: Show test log
+        if: failure()
+        run: cat tests/testsuite.log || true

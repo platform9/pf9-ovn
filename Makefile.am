@@ -86,6 +86,9 @@ EXTRA_DIST = \
 	README.rst \
 	NOTICE \
 	.cirrus.yml \
+	.ci/pf9-build-debs.sh \
+	.ci/pf9-image-smoke.sh \
+	.github/workflows/pf9-checks.yml \
 	.ci/ci.sh \
 	.ci/dpdk-build.sh \
 	.ci/dpdk-prepare.sh \

@@ -602,6 +602,22 @@
         </p>
       </dd>
 
+      <!-- PF9 start -->
+      <dt>
+        <code>external-ids:pf9-ovn-version</code> in the <code>Bridge</code>
+        table
+      </dt>
+
+      <dd>
+        <p>
+          This key represents the version of the running
+          <code>ovn-controller</code>, for example
+          <code>24.03.6.pf9.2026.12.0.5375657</code>.  After an upgrade it is
+          updated before the OpenFlow flows are.
+        </p>
+      </dd>
+      <!-- PF9 end -->
+
       <dt>
         <code>external-ids:ovn-nb-cfg</code> in the <code>Bridge</code> table
       </dt>

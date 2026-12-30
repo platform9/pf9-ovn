@@ -608,6 +608,55 @@ OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
 
+# PF9 start
+AT_SETUP([ovn-controller - version in OVS])
+AT_KEYWORDS([ovn])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+version=$(ovn-controller --version | sed -n 's/^ovn-controller //p')
+AT_CHECK([test -n "$version"])
+check_version() {
+    OVS_WAIT_UNTIL([
+        test "$(ovs-vsctl get Bridge br-int external_ids:pf9-ovn-version)" \
+            = "\"$version\""
+    ])
+}
+
+AS_BOX([Set after the start])
+check_version
+
+AS_BOX([Corrected if it is wrong, removed, or from another version])
+check ovs-vsctl set Bridge br-int external_ids:pf9-ovn-version=1.2.3
+check_version
+check ovs-vsctl remove Bridge br-int external_ids pf9-ovn-version
+check_version
+
+AS_BOX([Set again after br-int was created again])
+check ovs-vsctl del-br br-int
+check_version
+
+# Without the Southbound database there are no new flows yet, so the version
+# is written before the flows of the old ovn-controller are replaced.
+AS_BOX([Set by a new ovn-controller before it has any flows])
+remote=$(ovs-vsctl get Open_vSwitch . external_ids:ovn-remote)
+OVS_APP_EXIT_AND_WAIT([ovn-controller])
+check ovs-vsctl set Bridge br-int external_ids:pf9-ovn-version=1.2.3 \
+    -- set Open_vSwitch . external_ids:ovn-remote=unix:none.sock
+start_daemon ovn-controller
+check_version
+check ovs-vsctl set Open_vSwitch . external_ids:ovn-remote="$remote"
+check ovn-nbctl --wait=hv sync
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+# PF9 end
+
 OVN_FOR_EACH_NORTHD([
 AT_SETUP([features])
 AT_KEYWORDS([features])

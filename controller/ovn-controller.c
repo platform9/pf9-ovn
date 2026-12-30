@@ -139,6 +139,9 @@ static unixctl_cb_func debug_delay_nb_cfg_report;
 #define OVS_NB_CFG_NAME "ovn-nb-cfg"
 #define OVS_NB_CFG_TS_NAME "ovn-nb-cfg-ts"
 #define OVS_STARTUP_TS_NAME "ovn-startup-ts"
+/* PF9 start */
+#define OVS_PF9_OVN_VERSION_NAME "pf9-ovn-version"
+/* PF9 end */
 
 struct br_int_remote {
     char *target;
@@ -832,6 +835,31 @@ get_nb_cfg(const struct sbrec_sb_global_table *sb_global_table,
     nb_cfg = sb ? sb->nb_cfg : 0;
     return nb_cfg;
 }
+
+/* PF9 start */
+/* Writes the version of this ovn-controller to 'br_int', unless it is there.
+ * pf9-netmeter reads it, because the numbers of the OpenFlow tables that it
+ * watches depend on the OVN version.
+ *
+ * This must run before ofctrl_run() and ofctrl_put(), so that after an upgrade
+ * the new version is known before the flows of the old one are replaced. */
+static void
+store_ovn_version(struct ovsdb_idl_txn *ovs_txn,
+                  const struct ovsrec_bridge *br_int)
+{
+    if (!ovs_txn || !br_int) {
+        return;
+    }
+
+    const char *stored = smap_get(&br_int->external_ids,
+                                  OVS_PF9_OVN_VERSION_NAME);
+    if (!stored || strcmp(stored, OVN_PACKAGE_VERSION)) {
+        ovsrec_bridge_update_external_ids_setkey(br_int,
+                                                 OVS_PF9_OVN_VERSION_NAME,
+                                                 OVN_PACKAGE_VERSION);
+    }
+}
+/* PF9 end */
 
 /* Propagates the local cfg seqno, 'cur_cfg', to the chassis_private record
  * and to the local OVS DB.
@@ -7276,6 +7304,9 @@ main(int argc, char *argv[])
                        ovsrec_server_has_datapath_table(ovs_idl_loop.idl)
                        ? &br_int_dp
                        : NULL);
+        /* PF9 start */
+        store_ovn_version(ovs_idl_txn, br_int);
+        /* PF9 end */
         br_int_remote_update(&br_int_remote, br_int, ovs_table);
         statctrl_update_swconn(br_int_remote.target,
                                br_int_remote.probe_interval);
